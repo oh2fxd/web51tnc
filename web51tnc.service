@@ -16,6 +16,10 @@ Environment=PORT=8000
 Environment=TNC_IP=192.168.1.120
 Environment=TNC_PORT=60000
 Environment=AUTO_CONNECT=1
+# Link diagnostics: force a reconnect after this many seconds with zero RX bytes
+# (0 disables). Heartbeat line is logged every RX_HEARTBEAT_SEC seconds.
+Environment=RX_STALL_SEC=900
+Environment=RX_HEARTBEAT_SEC=300
 
 [Install]
 WantedBy=multi-user.target

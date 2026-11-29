@@ -208,9 +208,38 @@ Open your browser at **`http://localhost:8000`** (or `http://<pi-ip>:8000`).
 | `--tnc-port` | `TNC_PORT` | `60000` | NET-51TNC target TCP port |
 | `--no-auto-connect` | `AUTO_CONNECT=0` | Enabled | Disable background auto-reconnect worker |
 | `--reload` | — | Disabled | Enable uvicorn auto-reload (development only) |
+| — | `LOG_LEVEL` | `INFO` | Python log level (`DEBUG` logs every raw RX line) |
+| — | `RX_LOG_RAW` | `0` | Log every received line at INFO (not just RF packets) |
+| — | `RX_STALL_SEC` | `900` | Force a TCP reconnect after this many seconds with zero RX bytes (`0` disables) |
+| — | `RX_HEARTBEAT_SEC` | `300` | How often the `[RX] link alive ...` heartbeat is logged |
+| — | `TCP_KEEPALIVE_IDLE` / `_INTVL` / `_CNT` | `30` / `10` / `3` | Kernel TCP keepalive (a half-open TNC link is dropped after ~60 s) |
+| — | `STATIONS_FLUSH_SEC` | `5` | Heard-stations persistence interval (coalesced to protect the RX loop) |
 
 ### Headless Raspberry Pi Auto-Reconnect
 By default, Web51TNC runs an autonomous background supervisor that continually maintains a link to the NET-51TNC. If the TNC reboots or the cable is disconnected, Web51TNC reconnects automatically and re-polls configuration without requiring browser interaction.
+
+### 🔍 Diagnosing "it received a few packets, then went quiet"
+The NET-51TNC firmware can stop streaming while the TCP socket still looks
+open (a wedged serial/RX path on the TNC side, or a W5100 buffer that filled up).
+Web51TNC therefore separates "radio is quiet" from "the stream is dead":
+
+* Every RF packet is logged at INFO (`RX RF [RF->TNC] ...`); IS/gateway traffic
+  and raw lines are available at `DEBUG` or with `RX_LOG_RAW=1`.
+* A `[RX] link alive ...` heartbeat is logged every `RX_HEARTBEAT_SEC` with byte,
+  line and packet counters plus the time since the last byte.
+* TCP keepalive plus the RX stall watchdog (`RX_STALL_SEC`) close and re-establish
+  a wedged link; the reply is logged as `[RX] Forcing link reset (<reason>)`.
+* The dashboard's **Live Packet Console** header shows `RX: <n>s ago`, and
+  `GET /api/diagnostics` returns the same counters plus the last 20 link events:
+
+```bash
+curl -s http://<pi-ip>:8000/api/diagnostics | python3 -m json.tool
+sudo journalctl -u web51tnc -b | grep -E "\[RX\]|listener|EEPROM"
+```
+
+Interpretation: `rx.idle_sec` keeps growing while `connected` stays `true` ->
+the TNC stopped sending (watchdog will reset the link). Small `idle_sec` but
+`packet_idle_sec` large -> link is healthy, the RF channel is simply quiet.
 
 ---
 

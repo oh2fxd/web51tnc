@@ -1,4 +1,4 @@
-# Web51TNC v1.1.0 — Release Notes
+# Web51TNC v1.4.0 — Release Notes
 
 **Web51TNC** is an open-source, cross-platform web controller, live Leaflet.js tactical APRS map, and Raspberry Pi appliance for the **NET-51TNC / APRS 51TNC** hardware TNC / iGate / digipeater.
 
@@ -9,6 +9,32 @@ Repository: [github.com/oh2fxd/web51tnc](https://github.com/oh2fxd/web51tnc)
 | ![Live Map](docs/screenshots/live-map.png) | ![iGate Configuration](docs/screenshots/igate-config.png) |
 
 ---
+
+## Highlights in v1.4.0 — Link diagnostics & RX hardening
+
+Field report: a unit decoded a few packets and then went silent while the
+dashboard still showed "connected". This release makes that failure visible and
+self-healing:
+
+* **RX counters & heartbeat**: bytes, lines, packets, RF packets and handler
+  errors are tracked, and `[RX] link alive ...` is logged periodically with the
+  time since the last byte. `GET /api/status`/`/api/diagnostics` expose the same
+  data plus the last 20 link events.
+* **Listener can no longer die silently**: unexpected exceptions are logged with
+  a traceback per chunk and the link is marked down so auto-reconnect recovers
+  it (previously an exception stopped reception while `connected` stayed true).
+* **Stall watchdog + TCP keepalive**: a live-but-silent TNC link is detected
+  (`RX_STALL_SEC`, default 900 s) and force-reconnected; kernel keepalive drops
+  half-open sockets in ~60 s.
+* **RX loop no longer blocked by slow browsers**: WebSocket fan-out is queued
+  (bounded, oldest-dropped) instead of awaited per packet, which matters over
+  remote SSH/pinggy tunnels.
+* **Heard-stations persistence coalesced** (5 s) instead of serialising up to
+  500 stations with 50-point tracks on every single packet.
+* **Dashboard shows `RX: <n>s ago`** so a quiet radio is distinguishable from a
+  dead stream at a glance.
+
+### Previous release
 
 ## Highlights in v1.1.0
 

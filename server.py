@@ -3,7 +3,7 @@ FastAPI Server & Web UI for NET51TNC APRS Gateway / Digipeater
 """
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import ipaddress
@@ -15,6 +15,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from typing import Dict, Any, List, Optional, Union
 
 from fastapi import (
@@ -56,10 +57,20 @@ from net51tnc_protocol import (
     DEFAULT_IP,
 )
 
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
 logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
+    format="%(asctime)s [%(levelname)s] %(message)s",
 )
 logger = logging.getLogger("web51tnc")
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
 
 MAX_HEARD_STATIONS = int(os.environ.get("MAX_HEARD_STATIONS", "500"))
 MAX_LONGEST_STATIONS = int(os.environ.get("MAX_LONGEST_STATIONS", "50"))
@@ -67,6 +78,19 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 MAX_STATION_AGE_SEC = int(
     os.environ.get("MAX_STATION_AGE_SEC", "7200")
 )  # 2 hours live map retention
+
+# --- RX / link observability knobs -------------------------------------------
+# Keepalive + watchdog: the NET-51TNC firmware (and its W5100 socket) can stop
+# streaming while the TCP connection still looks open. TCP keepalive detects a
+# dead peer, the stall watchdog detects a live-but-silent peer.
+RX_LOG_RAW = _env_bool("RX_LOG_RAW", False)  # log every raw line at INFO
+RX_HEARTBEAT_SEC = int(os.environ.get("RX_HEARTBEAT_SEC", "300"))
+RX_STALL_SEC = int(os.environ.get("RX_STALL_SEC", "900"))  # 0 disables
+TCP_KEEPALIVE_IDLE = int(os.environ.get("TCP_KEEPALIVE_IDLE", "30"))
+TCP_KEEPALIVE_INTVL = int(os.environ.get("TCP_KEEPALIVE_INTVL", "10"))
+TCP_KEEPALIVE_CNT = int(os.environ.get("TCP_KEEPALIVE_CNT", "3"))
+BROADCAST_QUEUE_MAX = int(os.environ.get("BROADCAST_QUEUE_MAX", "2000"))
+STATIONS_FLUSH_SEC = float(os.environ.get("STATIONS_FLUSH_SEC", "5"))
 DEFAULT_BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backups")
 RAM_STATIONS_PATH = (
     "/dev/shm/web51tnc_stations.json"
@@ -258,6 +282,45 @@ class TNCManager:
         self.update_info: Optional[Dict[str, Any]] = None
         self._last_update_check_ts: float = 0.0
         self._config_event = asyncio.Event()
+
+        # --- RX / link diagnostics -------------------------------------------
+        # Counters are cumulative for the process lifetime; per-session deltas
+        # are logged when a listener stops so a silent link is immediately
+        # distinguishable from a quiet radio channel.
+        self.rx_bytes = 0
+        self.rx_chunks = 0
+        self.rx_lines = 0
+        self.rx_packets = 0
+        self.rx_rf_packets = 0
+        self.rx_unparsed = 0
+        self.rx_config_frames = 0
+        self.rx_handler_errors = 0
+        self.rx_started_at: Optional[str] = None
+        self.last_rx_monotonic: Optional[float] = None
+        self.last_packet_monotonic: Optional[float] = None
+        self.last_rx_iso: Optional[str] = None
+        self.last_packet_iso: Optional[str] = None
+        self.link_started_monotonic: Optional[float] = None
+        self.link_established_at: Optional[str] = None
+        self.reconnect_count = 0
+        self.last_link_error: Optional[str] = None
+        self.rx_events: deque = deque(maxlen=200)
+
+        # Persisting heard_stations on every packet is extremely expensive once
+        # tracks accumulate (megabytes of JSON per packet). The live map only
+        # needs a few seconds of resolution, so writes are coalesced.
+        self._heard_dirty = False
+        self._last_stations_flush = 0.0
+
+        # WebSocket fan-out is decoupled from the RX loop: a slow browser tab
+        # (e.g. over a remote tunnel) must never stall packet reception.
+        self._broadcast_queue: asyncio.Queue = asyncio.Queue(
+            maxsize=max(10, BROADCAST_QUEUE_MAX)
+        )
+        self._broadcast_dropped = 0
+        self._broadcast_task: Optional[asyncio.Task] = None
+        self._rx_watchdog_task: Optional[asyncio.Task] = None
+
         self._load_persisted_state()
 
     async def _close_writer(self):
@@ -385,6 +448,27 @@ class TNCManager:
                     }
                 )
 
+    @staticmethod
+    def _configure_keepalive(sock) -> None:
+        """Enables TCP keepalive so a wedged/half-open TNC link is detected."""
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError as ex:
+            logger.debug("SO_KEEPALIVE not set: %s", ex)
+            return
+        for opt_name, value in (
+            ("TCP_KEEPIDLE", TCP_KEEPALIVE_IDLE),
+            ("TCP_KEEPINTVL", TCP_KEEPALIVE_INTVL),
+            ("TCP_KEEPCNT", TCP_KEEPALIVE_CNT),
+        ):
+            opt = getattr(socket, opt_name, None)
+            if opt is None:
+                continue
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, value)
+            except OSError as ex:
+                logger.debug("%s not set: %s", opt_name, ex)
+
     async def try_connect(
         self, ip: Optional[str] = None, port: Optional[int] = None
     ) -> bool:
@@ -411,14 +495,39 @@ class TNCManager:
                 asyncio.open_connection(self.ip, self.port), timeout=5.0
             )
             sock = self.writer.get_extra_info("socket")
+            local_addr = peer_addr = None
             if sock is not None:
+                try:
+                    local_addr = sock.getsockname()
+                    peer_addr = sock.getpeername()
+                except OSError:
+                    pass
                 try:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
                     pass
+                self._configure_keepalive(sock)
             self.framer = StreamFramer()
+            self.last_rx_monotonic = None
+            self.last_rx_iso = None
+            self.last_packet_monotonic = None
+            self.last_packet_iso = None
+            self.link_started_monotonic = time.monotonic()
+            self.link_established_at = datetime.now(timezone.utc).isoformat(
+                timespec="seconds"
+            )
+            self.last_link_error = None
             self.listen_task = asyncio.create_task(self._listen_loop())
-            logger.info("Connected to NET51TNC at %s:%d", self.ip, self.port)
+            logger.info(
+                "Connected to NET51TNC at %s:%d (local %s, peer %s, TCP keepalive %ds/%ds/%d)",
+                self.ip,
+                self.port,
+                local_addr,
+                peer_addr,
+                TCP_KEEPALIVE_IDLE,
+                TCP_KEEPALIVE_INTVL,
+                TCP_KEEPALIVE_CNT,
+            )
             await self.transition_state(ConnectionState.CONNECTED, "socket_opened")
             return True
         except (OSError, asyncio.TimeoutError) as e:
@@ -440,30 +549,50 @@ class TNCManager:
 
     async def auto_reconnect_loop(self):
         while True:
-            if (
-                self.state
-                not in (
-                    ConnectionState.CONNECTED,
-                    ConnectionState.CONNECTING,
-                    ConnectionState.REBOOTING,
-                )
-                and self.auto_reconnect
-            ):
-                logger.info(
-                    "Auto-connect daemon attempting link to %s:%d...",
-                    self.ip,
-                    self.port,
-                )
-                success = await self.try_connect(self.ip, self.port)
-                if success:
-                    await asyncio.sleep(1.0)
-                    try:
-                        await self.read_config()
-                    except HTTPException as ex:
-                        logger.debug(
-                            "Initial config poll after auto-connect: %s", ex.detail
-                        )
+            try:
+                await self._auto_reconnect_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Auto-reconnect iteration failed")
             await asyncio.sleep(10.0)
+
+    async def _auto_reconnect_tick(self):
+        """Supervisor pass: heal a dead listener task, then reconnect if down."""
+        # Belt and braces: if the listener task is gone while we still believe
+        # the link is up, nothing would ever notice a silent stream. Reset it.
+        if self.state == ConnectionState.CONNECTED and (
+            self.listen_task is None or self.listen_task.done()
+        ):
+            logger.warning(
+                "Listener task is not running while state=connected; resetting link"
+            )
+            await self._force_reconnect("listener_task_gone")
+            return
+
+        if (
+            self.state
+            not in (
+                ConnectionState.CONNECTED,
+                ConnectionState.CONNECTING,
+                ConnectionState.REBOOTING,
+            )
+            and self.auto_reconnect
+        ):
+            logger.info(
+                "Auto-connect daemon attempting link to %s:%d...",
+                self.ip,
+                self.port,
+            )
+            success = await self.try_connect(self.ip, self.port)
+            if success:
+                await asyncio.sleep(1.0)
+                try:
+                    await self.read_config()
+                except HTTPException as ex:
+                    logger.debug(
+                        "Initial config poll after auto-connect: %s", ex.detail
+                    )
 
     async def disconnect(self):
         if self.reboot_task and not self.reboot_task.done():
@@ -549,20 +678,30 @@ class TNCManager:
         return len(expired) > 0
 
     def _record_station(self, src: str, station: Dict[str, Any]):
-        """Maintains a bounded 2-hour LRU of heard stations and persists to disk."""
+        """Maintains a bounded 2-hour LRU of heard stations.
+
+        Persistence is deferred to _heard_flush_loop: serialising every station
+        (with up to 50 track points each) on every packet costs megabytes of
+        JSON per packet and starves the event loop / TNC socket.
+        """
         self._prune_expired_stations()
         if src in self.heard_stations:
             self.heard_stations.move_to_end(src)
         self.heard_stations[src] = station
         while len(self.heard_stations) > MAX_HEARD_STATIONS:
             self.heard_stations.popitem(last=False)
-        self._save_heard_stations()
+        self._heard_dirty = True
 
     def _save_heard_stations(self):
-        """Persists live stations in RAM tmpfs (/dev/shm or /tmp) to avoid SD/USB flash wear."""
+        """Persists live stations in RAM tmpfs (/dev/shm or /tmp) to avoid SD/USB flash wear.
+
+        Called at most once per STATIONS_FLUSH_SEC (see _heard_flush_loop).
+        """
         try:
-            with open(RAM_STATIONS_PATH, "w", encoding="utf-8") as f:
+            tmp_path = f"{RAM_STATIONS_PATH}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(list(self.heard_stations.values()), f)
+            os.replace(tmp_path, RAM_STATIONS_PATH)
         except OSError as ex:
             logger.debug("Could not persist heard_stations to RAM tmpfs: %s", ex)
 
@@ -789,189 +928,427 @@ class TNCManager:
                 logger.warning("Failed to read initial EEPROM backup: %s", ex)
         return None
 
+    # ------------------------------------------------------------------
+    # RX diagnostics helpers
+    # ------------------------------------------------------------------
+    def _note_rx_event(self, kind: str, detail: str = "") -> None:
+        """Records a small ring buffer of link/RX events for remote debugging."""
+        self.rx_events.append(
+            {
+                "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "kind": kind,
+                "detail": detail,
+            }
+        )
+
+    def rx_diagnostics(self) -> Dict[str, Any]:
+        """Snapshot of link health, byte/packet counters and recent RX events."""
+        now = time.monotonic()
+        idle = None
+        if self.last_rx_monotonic is not None:
+            idle = round(max(0.0, now - self.last_rx_monotonic), 1)
+        pkt_idle = None
+        if self.last_packet_monotonic is not None:
+            pkt_idle = round(max(0.0, now - self.last_packet_monotonic), 1)
+        return {
+            "link_established_at": self.link_established_at,
+            "rx_started_at": self.rx_started_at,
+            "last_data_at": self.last_rx_iso,
+            "last_packet_at": self.last_packet_iso,
+            "idle_sec": idle,
+            "packet_idle_sec": pkt_idle,
+            "bytes": self.rx_bytes,
+            "chunks": self.rx_chunks,
+            "lines": self.rx_lines,
+            "packets": self.rx_packets,
+            "rf_packets": self.rx_rf_packets,
+            "unparsed_lines": self.rx_unparsed,
+            "config_frames": self.rx_config_frames,
+            "handler_errors": self.rx_handler_errors,
+            "reconnect_count": self.reconnect_count,
+            "last_link_error": self.last_link_error,
+            "listen_task_alive": bool(self.listen_task and not self.listen_task.done()),
+            "ws_queue_depth": self._broadcast_queue.qsize(),
+            "ws_queue_dropped": self._broadcast_dropped,
+            "recent_events": list(self.rx_events)[-20:],
+        }
+
+    async def _force_reconnect(self, reason: str) -> None:
+        """Drops the current socket so the auto-reconnect loop re-establishes it."""
+        self.last_link_error = reason
+        self.reconnect_count += 1
+        self._note_rx_event("forced_reconnect", reason)
+        logger.warning("[RX] Forcing link reset (%s)", reason)
+        if self.listen_task and not self.listen_task.done():
+            self.listen_task.cancel()
+        await self._close_writer()
+        await self.transition_state(
+            ConnectionState.DISCONNECTED, f"forced_reconnect: {reason}"
+        )
+
+    async def _rx_watchdog_loop(self) -> None:
+        """Heartbeat + stall detector: a live-but-silent TNC link cannot hide."""
+        last_heartbeat = time.monotonic()
+        while True:
+            try:
+                await asyncio.sleep(15.0)
+                if not self.connected:
+                    continue
+                last_heartbeat = await self._rx_health_tick(last_heartbeat)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[RX] watchdog iteration failed")
+
+    async def _rx_health_tick(self, last_heartbeat: float) -> float:
+        """One watchdog pass: heartbeat log + forced reconnect on RX silence."""
+        now = time.monotonic()
+        reference = self.last_rx_monotonic or self.link_started_monotonic
+        idle = max(0.0, now - reference) if reference else 0.0
+
+        if RX_HEARTBEAT_SEC and now - last_heartbeat >= RX_HEARTBEAT_SEC:
+            last_heartbeat = now
+            pkt_idle = (
+                round(now - self.last_packet_monotonic, 0)
+                if self.last_packet_monotonic
+                else None
+            )
+            logger.info(
+                "[RX] link alive %s:%d - %d B / %d lines / %d packets total, "
+                "last byte %.0fs ago, last packet %s; ws queue %d (dropped %d)",
+                self.ip,
+                self.port,
+                self.rx_bytes,
+                self.rx_lines,
+                self.rx_packets,
+                idle,
+                f"{pkt_idle:.0f}s ago" if pkt_idle is not None else "never",
+                self._broadcast_queue.qsize(),
+                self._broadcast_dropped,
+            )
+
+        if RX_STALL_SEC and idle >= RX_STALL_SEC:
+            await self._force_reconnect(
+                f"no RX data for {idle:.0f}s (limit {RX_STALL_SEC}s)"
+            )
+        return last_heartbeat
+
+    async def _heard_flush_loop(self) -> None:
+        """Coalesces heard_stations persistence to at most one write per interval."""
+        while True:
+            try:
+                await asyncio.sleep(max(1.0, STATIONS_FLUSH_SEC))
+                if self._heard_dirty:
+                    self._heard_dirty = False
+                    self._save_heard_stations()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Periodic heard_stations flush failed")
+
+    async def _broadcast_worker(self) -> None:
+        """Drains the fan-out queue so RX never waits on a slow WebSocket client."""
+        while True:
+            message = await self._broadcast_queue.get()
+            try:
+                await self._deliver_broadcast(message)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("[WS] broadcast delivery failed")
+
+    async def _process_rx_chunk(self, chunk: bytes) -> int:
+        """Frames and dispatches one TCP chunk. Returns parsed packet count.
+
+        Raises nothing on malformed input: the caller isolates exceptions so a
+        single bad frame can never kill the listener.
+        """
+        parsed_packets = 0
+        framed = self.framer.feed(chunk)
+
+        # 1. Config Payload Handling
+        if framed["config_ready"]:
+            payload = framed["config_ready"]
+            self.raw_template = payload[6:518]
+            self.rx_config_frames += 1
+            try:
+                self.last_config = parse_eeprom(self.raw_template)
+                self._safekeep_eeprom(self.raw_template, self.last_config)
+                self.config_state = ConfigSyncState.SYNCED
+                self._config_event.set()
+                logger.info(
+                    "EEPROM config frame received (%d B, callsign=%s-%s)",
+                    len(payload),
+                    self.last_config.get("callsign"),
+                    self.last_config.get("ssid"),
+                )
+                self._note_rx_event(
+                    "config_frame",
+                    f"{self.last_config.get('callsign')}-{self.last_config.get('ssid')}",
+                )
+                await self.broadcast(
+                    {
+                        "type": "config_update",
+                        "config": self.last_config,
+                        "status": self.latest_status,
+                        "weather": self.latest_weather,
+                        "config_state": self.config_state.value,
+                    }
+                )
+            except ValueError as ex:
+                self.config_state = ConfigSyncState.ERROR
+                logger.error("Error parsing EEPROM: %s", ex)
+
+        # 2. Complete Lines Handling (Split packets cleanly assembled)
+        for line in framed["lines"]:
+            self.rx_lines += 1
+            if RX_LOG_RAW:
+                logger.info("RX %s", line)
+            else:
+                logger.debug("RX %s", line)
+
+            packet = parse_aprs_packet(line)
+            if packet and packet.get("is_packet"):
+                parsed_packets += 1
+                self.rx_packets += 1
+                self.last_packet_monotonic = time.monotonic()
+                self.last_packet_iso = datetime.now(timezone.utc).isoformat(
+                    timespec="seconds"
+                )
+                if packet.get("is_server"):
+                    logger.debug(
+                        "RX IS/GATE [%s] %s",
+                        packet.get("tnc_tag") or "-",
+                        line,
+                    )
+                else:
+                    self.rx_rf_packets += 1
+                    logger.info("RX RF [%s] %s", packet.get("tnc_tag") or "-", line)
+
+                src = packet["source"]
+                now_dt = datetime.now(timezone.utc)
+                now_iso = now_dt.isoformat()
+                freshness, age_sec = compute_station_freshness(now_iso, now_dt)
+
+                existing = self.heard_stations.get(src)
+                prev_heard_iso = existing.get("last_heard") if existing else None
+                is_echo = False
+                if existing and packet.get("tnc_tag") == "TNC->IS" and prev_heard_iso:
+                    _, prev_age = compute_station_freshness(prev_heard_iso, now_dt)
+                    if prev_age < 3.0:
+                        is_echo = True
+
+                station = existing or {
+                    "callsign": src,
+                    "first_heard": now_iso,
+                    "packet_count": 0,
+                    "lat": None,
+                    "lon": None,
+                    "comment": "",
+                    "path": packet.get("path", ""),
+                }
+                station["last_heard"] = now_iso
+                if not is_echo:
+                    station["packet_count"] += 1
+                station["last_raw"] = line
+                station["is_server"] = packet.get("is_server", False)
+                station["freshness"] = freshness.value
+                station["age_sec"] = round(age_sec, 1)
+
+                if packet.get("lat") is not None:
+                    station["lat"] = packet["lat"]
+                    station["lon"] = packet["lon"]
+                    station["symbol_table"] = packet.get("symbol_table", "/")
+                    station["symbol_code"] = packet.get("symbol_code", "")
+                    track = station.setdefault("track", [])
+                    if (
+                        not track
+                        or track[-1]["lat"] != packet["lat"]
+                        or track[-1]["lon"] != packet["lon"]
+                    ):
+                        track.append(
+                            {
+                                "lat": packet["lat"],
+                                "lon": packet["lon"],
+                                "time": now_iso,
+                            }
+                        )
+                        if len(track) > 50:
+                            track.pop(0)
+                if packet.get("comment"):
+                    station["comment"] = packet["comment"]
+                if packet.get("weather"):
+                    station["weather"] = packet["weather"]
+                    # Only update local gateway weather if packet matches configured local callsign
+                    local_call = (self.last_config or {}).get("callsign", "").upper()
+                    if local_call and src.split("-")[0] == local_call:
+                        self.latest_weather = packet["weather"]
+
+                gw_coords = self._get_gateway_coords()
+                self._enrich_station_distance(station, gw_coords)
+                hof_updated = False
+                if (
+                    gw_coords is not None
+                    and packet.get("lat") is not None
+                    and packet.get("lon") is not None
+                ):
+                    dist_km = haversine_km(
+                        gw_coords[0],
+                        gw_coords[1],
+                        float(packet["lat"]),
+                        float(packet["lon"]),
+                    )
+                    brng = bearing_deg(
+                        gw_coords[0],
+                        gw_coords[1],
+                        float(packet["lat"]),
+                        float(packet["lon"]),
+                    )
+                    packet["distance_km"] = dist_km
+                    packet["bearing_deg"] = brng
+                    hof_updated = self._record_longest_station(
+                        src, packet, station, dist_km, brng, now_iso
+                    )
+
+                self._record_station(src, station)
+
+                await self.broadcast(
+                    {
+                        "type": "packet",
+                        "packet": packet,
+                        "station": station,
+                    }
+                )
+                if hof_updated:
+                    await self.broadcast(
+                        {
+                            "type": "longest_stations_update",
+                            "longest_stations": self.get_longest_stations(),
+                        }
+                    )
+            else:
+                # Non-packet raw telemetry / status line from TNC hardware
+                self.rx_unparsed += 1
+                wx_check = (
+                    packet.get("weather") if packet else parse_weather_telemetry(line)
+                )
+                if wx_check:
+                    self.latest_weather = wx_check
+                    await self.broadcast(
+                        {
+                            "type": "weather",
+                            "weather": wx_check,
+                        }
+                    )
+
+                self._parse_status_text(line)
+
+                await self.broadcast(
+                    {
+                        "type": "raw_line",
+                        "line": line,
+                        "status": self.latest_status,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+        return parsed_packets
+
     async def _listen_loop(self):
+        """Reads the TNC byte stream. Never dies silently.
+
+        Any unexpected exception is logged with a traceback; the link is marked
+        down so the auto-reconnect supervisor can recover it. A silent-but-open
+        socket is handled by the separate RX watchdog.
+        """
+        self.rx_started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        session_bytes = 0
+        session_packets = 0
+        end_reason = "unknown"
+        self._note_rx_event("listen_start", f"{self.ip}:{self.port}")
+        logger.info(
+            "TNC listener started (%s:%d); waiting for stream bytes",
+            self.ip,
+            self.port,
+        )
+
         while self.connected and self.reader:
             try:
                 chunk = await self.reader.read(4096)
-                if not chunk:
-                    if self.state != ConnectionState.REBOOTING:
-                        logger.warning("Connection closed by remote NET51TNC")
-                    break
-
-                framed = self.framer.feed(chunk)
-
-                # 1. Config Payload Handling
-                if framed["config_ready"]:
-                    payload = framed["config_ready"]
-                    self.raw_template = payload[6:518]
-                    try:
-                        self.last_config = parse_eeprom(self.raw_template)
-                        self._safekeep_eeprom(self.raw_template, self.last_config)
-                        self.config_state = ConfigSyncState.SYNCED
-                        self._config_event.set()
-                        await self.broadcast(
-                            {
-                                "type": "config_update",
-                                "config": self.last_config,
-                                "status": self.latest_status,
-                                "weather": self.latest_weather,
-                                "config_state": self.config_state.value,
-                            }
-                        )
-                    except ValueError as ex:
-                        self.config_state = ConfigSyncState.ERROR
-                        logger.error("Error parsing EEPROM: %s", ex)
-
-                # 2. Complete Lines Handling (Split packets cleanly assembled)
-                for line in framed["lines"]:
-                    packet = parse_aprs_packet(line)
-                    if packet and packet.get("is_packet"):
-                        src = packet["source"]
-                        now_dt = datetime.now(timezone.utc)
-                        now_iso = now_dt.isoformat()
-                        freshness, age_sec = compute_station_freshness(now_iso, now_dt)
-
-                        existing = self.heard_stations.get(src)
-                        prev_heard_iso = (
-                            existing.get("last_heard") if existing else None
-                        )
-                        is_echo = False
-                        if (
-                            existing
-                            and packet.get("tnc_tag") == "TNC->IS"
-                            and prev_heard_iso
-                        ):
-                            _, prev_age = compute_station_freshness(
-                                prev_heard_iso, now_dt
-                            )
-                            if prev_age < 3.0:
-                                is_echo = True
-
-                        station = existing or {
-                            "callsign": src,
-                            "first_heard": now_iso,
-                            "packet_count": 0,
-                            "lat": None,
-                            "lon": None,
-                            "comment": "",
-                            "path": packet.get("path", ""),
-                        }
-                        station["last_heard"] = now_iso
-                        if not is_echo:
-                            station["packet_count"] += 1
-                        station["last_raw"] = line
-                        station["is_server"] = packet.get("is_server", False)
-                        station["freshness"] = freshness.value
-                        station["age_sec"] = round(age_sec, 1)
-
-                        if packet.get("lat") is not None:
-                            station["lat"] = packet["lat"]
-                            station["lon"] = packet["lon"]
-                            station["symbol_table"] = packet.get("symbol_table", "/")
-                            station["symbol_code"] = packet.get("symbol_code", "")
-                            track = station.setdefault("track", [])
-                            if (
-                                not track
-                                or track[-1]["lat"] != packet["lat"]
-                                or track[-1]["lon"] != packet["lon"]
-                            ):
-                                track.append(
-                                    {
-                                        "lat": packet["lat"],
-                                        "lon": packet["lon"],
-                                        "time": now_iso,
-                                    }
-                                )
-                                if len(track) > 50:
-                                    track.pop(0)
-                        if packet.get("comment"):
-                            station["comment"] = packet["comment"]
-                        if packet.get("weather"):
-                            station["weather"] = packet["weather"]
-                            # Only update local gateway weather if packet matches configured local callsign
-                            local_call = (
-                                (self.last_config or {}).get("callsign", "").upper()
-                            )
-                            if local_call and src.split("-")[0] == local_call:
-                                self.latest_weather = packet["weather"]
-
-                        gw_coords = self._get_gateway_coords()
-                        self._enrich_station_distance(station, gw_coords)
-                        hof_updated = False
-                        if (
-                            gw_coords is not None
-                            and packet.get("lat") is not None
-                            and packet.get("lon") is not None
-                        ):
-                            dist_km = haversine_km(
-                                gw_coords[0],
-                                gw_coords[1],
-                                float(packet["lat"]),
-                                float(packet["lon"]),
-                            )
-                            brng = bearing_deg(
-                                gw_coords[0],
-                                gw_coords[1],
-                                float(packet["lat"]),
-                                float(packet["lon"]),
-                            )
-                            packet["distance_km"] = dist_km
-                            packet["bearing_deg"] = brng
-                            hof_updated = self._record_longest_station(
-                                src, packet, station, dist_km, brng, now_iso
-                            )
-
-                        self._record_station(src, station)
-
-                        await self.broadcast(
-                            {
-                                "type": "packet",
-                                "packet": packet,
-                                "station": station,
-                            }
-                        )
-                        if hof_updated:
-                            await self.broadcast(
-                                {
-                                    "type": "longest_stations_update",
-                                    "longest_stations": self.get_longest_stations(),
-                                }
-                            )
-                    else:
-                        # Non-packet raw telemetry / status line from TNC hardware
-                        wx_check = (
-                            packet.get("weather")
-                            if packet
-                            else parse_weather_telemetry(line)
-                        )
-                        if wx_check:
-                            self.latest_weather = wx_check
-                            await self.broadcast(
-                                {
-                                    "type": "weather",
-                                    "weather": wx_check,
-                                }
-                            )
-
-                        self._parse_status_text(line)
-
-                        await self.broadcast(
-                            {
-                                "type": "raw_line",
-                                "line": line,
-                                "status": self.latest_status,
-                                "timestamp": datetime.now(timezone.utc).isoformat(),
-                            }
-                        )
-
             except asyncio.CancelledError:
+                end_reason = "cancelled"
                 break
             except OSError as e:
+                end_reason = f"socket_error: {e}"
                 logger.error("Socket error in TNC listener: %s", e)
                 break
+            except Exception:
+                end_reason = "reader_exception"
+                logger.exception("Unexpected error while reading from TNC socket")
+                break
 
-        if self.state != ConnectionState.REBOOTING:
-            await self.transition_state(ConnectionState.DISCONNECTED, "listener_closed")
+            if not chunk:
+                end_reason = "remote_closed"
+                if self.state != ConnectionState.REBOOTING:
+                    logger.warning(
+                        "Connection closed by remote NET51TNC after %d B / %d packets",
+                        session_bytes,
+                        session_packets,
+                    )
+                    self._note_rx_event(
+                        "remote_closed", f"{session_bytes}B/{session_packets}pkt"
+                    )
+                break
+
+            session_bytes += len(chunk)
+            self.rx_bytes += len(chunk)
+            self.rx_chunks += 1
+            self.last_rx_monotonic = time.monotonic()
+            self.last_rx_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            logger.debug("RX chunk: %d bytes", len(chunk))
+
+            try:
+                session_packets += await self._process_rx_chunk(chunk)
+            except asyncio.CancelledError:
+                end_reason = "cancelled"
+                break
+            except Exception:
+                # A single malformed frame must never stop reception.
+                self.rx_handler_errors += 1
+                self._note_rx_event("handler_error", f"chunk {len(chunk)}B")
+                logger.exception(
+                    "Error processing %d RX bytes (frame dropped, listener continues)",
+                    len(chunk),
+                )
+
+        if self.state == ConnectionState.REBOOTING:
+            logger.info("TNC listener ended during reboot (%s)", end_reason)
+            return
+
+        summary = (
+            f"{end_reason}: {session_bytes} B, {session_packets} packets this session "
+            f"(total {self.rx_bytes} B, {self.rx_packets} packets)"
+        )
+        self._note_rx_event("listen_stop", summary)
+
+        if end_reason == "cancelled":
+            # disconnect() / _force_reconnect() / reboot supervisor own the state
+            # transition; never clobber the recorded link error here.
+            logger.info(
+                "TNC listener cancelled (%d B, %d packets this session)",
+                session_bytes,
+                session_packets,
+            )
+            return
+
+        if self.state == ConnectionState.DISCONNECTED:
+            logger.info("TNC listener ended (%s)", summary)
+            return
+
+        logger.warning("TNC listener ended (%s); marking link down", summary)
+        self.last_link_error = end_reason
+        await self.transition_state(
+            ConnectionState.DISCONNECTED, f"listener_stopped: {end_reason}"
+        )
 
     async def send_command(self, cmd: bytes):
         if self.state == ConnectionState.REBOOTING:
@@ -1080,6 +1457,24 @@ class TNCManager:
         }
 
     async def broadcast(self, message: Dict[str, Any]):
+        """Queues a WebSocket message; never blocks the caller (RX path)."""
+        if not self.active_websockets:
+            return
+        try:
+            self._broadcast_queue.put_nowait(message)
+        except asyncio.QueueFull:
+            # Drop the oldest queued frame rather than stalling packet reception.
+            self._broadcast_dropped += 1
+            try:
+                self._broadcast_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._broadcast_queue.put_nowait(message)
+            except asyncio.QueueFull:
+                pass
+
+    async def _deliver_broadcast(self, message: Dict[str, Any]):
         if not self.active_websockets:
             return
         snapshot = list(self.active_websockets)
@@ -1401,8 +1796,21 @@ tnc = TNCManager()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logger.info(
+        "Web51TNC v%s starting (python %s, log level %s, RX stall limit %ss, keepalive %ds/%ds/%d)",
+        tnc._get_local_version(),
+        sys.version.split()[0],
+        LOG_LEVEL,
+        RX_STALL_SEC,
+        TCP_KEEPALIVE_IDLE,
+        TCP_KEEPALIVE_INTVL,
+        TCP_KEEPALIVE_CNT,
+    )
     reconnect_task = asyncio.create_task(tnc.auto_reconnect_loop())
     update_task = asyncio.create_task(tnc.auto_update_check_loop())
+    tnc._rx_watchdog_task = asyncio.create_task(tnc._rx_watchdog_loop())
+    tnc._broadcast_task = asyncio.create_task(tnc._broadcast_worker())
+    stations_task = asyncio.create_task(tnc._heard_flush_loop())
     if os.path.exists("/etc/systemd/system/web51tnc.service") and (
         not shutil.which("btmgmt")
         or not os.path.exists("/etc/systemd/system/web51tnc-bt-beacon.timer")
@@ -1411,10 +1819,19 @@ async def lifespan(app: FastAPI):
     yield
     reconnect_task.cancel()
     update_task.cancel()
+    stations_task.cancel()
+    if tnc._rx_watchdog_task:
+        tnc._rx_watchdog_task.cancel()
+    if tnc._broadcast_task:
+        tnc._broadcast_task.cancel()
     await tnc.disconnect()
+    if tnc.heard_stations:
+        tnc._save_heard_stations()
 
 
-app = FastAPI(title="Web51TNC Controller", version="1.1.0", lifespan=lifespan)
+app = FastAPI(
+    title="Web51TNC Controller", version=tnc._get_local_version(), lifespan=lifespan
+)
 
 cors_origins_env = os.environ.get("CORS_ORIGINS", "").strip()
 if cors_origins_env:
@@ -1444,6 +1861,8 @@ async def get_status():
         "state": tnc.state.value,
         "config_state": tnc.config_state.value,
         "reboot_seconds_remaining": tnc.reboot_seconds_remaining,
+        # Link/RX health: proves whether bytes still arrive from the TNC
+        "rx": tnc.rx_diagnostics(),
     }
 
 
@@ -1475,6 +1894,46 @@ async def get_state_summary():
         "active_stations": active_cnt,
         "rf_stations": rf_cnt,
         "has_weather": tnc.latest_weather is not None,
+        "rx_idle_sec": tnc.rx_diagnostics()["idle_sec"],
+        "rx_packet_idle_sec": tnc.rx_diagnostics()["packet_idle_sec"],
+    }
+
+
+@app.get("/api/diagnostics")
+async def get_diagnostics():
+    """Link/RX diagnostics for remote troubleshooting.
+
+    Answers the key question on a silent dashboard: is the TNC still sending
+    bytes (rx.idle_sec small) or has the stream died (large/None) while the
+    socket still reports connected?
+    """
+    return {
+        "version": tnc._get_local_version(),
+        "python": sys.version.split()[0],
+        "now": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "state": tnc.state.value,
+        "config_state": tnc.config_state.value,
+        "connected": tnc.connected,
+        "target": {"ip": tnc.ip, "port": tnc.port},
+        "auto_reconnect": tnc.auto_reconnect,
+        "config": {
+            "rx_stall_sec": RX_STALL_SEC,
+            "rx_heartbeat_sec": RX_HEARTBEAT_SEC,
+            "rx_log_raw": RX_LOG_RAW,
+            "log_level": LOG_LEVEL,
+            "keepalive": {
+                "idle": TCP_KEEPALIVE_IDLE,
+                "intvl": TCP_KEEPALIVE_INTVL,
+                "cnt": TCP_KEEPALIVE_CNT,
+            },
+        },
+        "rx": tnc.rx_diagnostics(),
+        "ws_clients": len(tnc.active_websockets),
+        "stations": {
+            "tracked": len(tnc.heard_stations),
+            "persist_interval_sec": STATIONS_FLUSH_SEC,
+            "persist_dirty": tnc._heard_dirty,
+        },
     }
 
 

@@ -248,7 +248,40 @@ document.addEventListener("DOMContentLoaded", () => {
   updateHeaderClock();
   setInterval(updateHeaderClock, 1000);
   setInterval(refreshStationFreshness, 30000);
+  pollRxHealth();
+  setInterval(pollRxHealth, 5000);
 });
+
+// Shows whether bytes are still arriving from the TNC. This is the fastest way
+// to distinguish "quiet radio channel" from "TCP stream silently wedged".
+async function pollRxHealth() {
+  const el = document.getElementById("telemetry-rx");
+  if (!el) return;
+  try {
+    const res = await fetch("/api/status");
+    if (!res.ok) return;
+    const data = await res.json();
+    const rx = data.rx || {};
+    if (!data.connected) {
+      el.textContent = "link down";
+      el.style.color = "var(--accent-red)";
+      return;
+    }
+    const idle = rx.idle_sec;
+    if (idle === null || idle === undefined) {
+      el.textContent = "no data yet";
+      el.style.color = "var(--accent-amber)";
+      return;
+    }
+    const pkt = rx.packet_idle_sec;
+    el.textContent = pkt === null || pkt === undefined
+      ? `${Math.round(idle)}s ago`
+      : `${Math.round(idle)}s ago (pkt ${Math.round(pkt)}s)`;
+    el.style.color = idle > 300 ? "var(--accent-red)" : "var(--accent-green)";
+  } catch (e) {
+    // Dashboard polls are best-effort; the WebSocket link carries the real data.
+  }
+}
 
 function refreshStationFreshness() {
   const nowMs = Date.now();

@@ -93,6 +93,14 @@ To ensure clean 1200 baud AFSK packet decoding and transmission:
   3. Power on with the jumper in place. Both **RXD** and **TXD** LEDs will illuminate solid, indicating reset complete.
   4. Power off, remove the jumper, and power on. IP resets to `192.168.1.120`, Gateway `192.168.1.1`.
 * **Bluetooth Pairing PIN**: Default code is **`1234`** (for models equipped with onboard Bluetooth module).
+* **"It decoded a few packets, then stopped" (old firmware)**: The BH4TDV firmware
+  changelog for **2014-02-25** fixes an occasional serial/interrupt loop that
+  wedges the TNC after an RF decode. The reported field symptom is the **RXD LED
+  staying lit** after a packet while the TCP link stays open but sends nothing.
+  If that is what you see, the TNC needs newer firmware or a power cycle — no
+  client-side fix helps. Web51TNC now detects the silent stream (log line
+  `[RX] Forcing link reset`) and reconnects, but a truly wedged MCU will only
+  recover on reboot. Source: [`docs/BH4TDV_CHANGELOG.txt`](docs/BH4TDV_CHANGELOG.txt).
 * **Multiple TNCs on Same Subnet**: If running multiple units, change the last byte of the MAC address in EEPROM to prevent ARP collisions.
 * **Low-Audio Transceiver Mod (R36)**: If using low-deviation transceivers (e.g. Yaesu FT-8GR or certain HTs) that consistently fail to decode, replacing mainboard resistor **R36** with **10kΩ** boosts demodulator input level.
 * **Hardware Squelch (SQL)**: STC MCU pin 29 (P4.6) connects via a 1N4148 diode to the radio DATA squelch line.
