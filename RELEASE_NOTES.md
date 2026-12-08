@@ -1,4 +1,4 @@
-# Web51TNC v1.4.0 — Release Notes
+# Web51TNC — Release Notes
 
 **Web51TNC** is an open-source, cross-platform web controller, live Leaflet.js tactical APRS map, and Raspberry Pi appliance for the **NET-51TNC / APRS 51TNC** hardware TNC / iGate / digipeater.
 
@@ -10,7 +10,21 @@ Repository: [github.com/oh2fxd/web51tnc](https://github.com/oh2fxd/web51tnc)
 
 ---
 
-## Highlights in v1.4.0 — Link diagnostics & RX hardening
+## v1.4.1 — Protocol, reconnect and persistence hardening
+
+Released 2026-12-08.
+
+* **Config framing hardened**: `#HELLO` is accepted only at the start of a fresh stream line, and a validated frame header is latched. APRS comments or binary payloads containing the literal text can no longer be mistaken for a 518-byte EEPROM frame.
+* **Disconnect now cancels an in-flight connection**: a TCP handshake still in progress is invalidated and its socket closed, so it cannot reconnect behind the operator's back.
+* **Persistence retries**: failed heard-station and Hall-of-Fame writes keep their dirty flag and are retried on the next flush.
+* **EEPROM sidecar repair**: missing or stale JSON backups are rebuilt from their binary after a partial write.
+* **Regression coverage**: tests exercise every TCP split point around `#HELLO`, disconnect races, and persistence/disk failures.
+
+**Full changelog**: [v1.4.0...v1.4.1](https://github.com/oh2fxd/web51tnc/compare/v1.4.0...v1.4.1)
+
+---
+
+## v1.4.0 — Link diagnostics & RX hardening
 
 Field report: a unit decoded a few packets and then went silent while the
 dashboard still showed "connected". This release makes that failure visible and
@@ -34,9 +48,7 @@ self-healing:
 * **Dashboard shows `RX: <n>s ago`** so a quiet radio is distinguishable from a
   dead stream at a glance.
 
-### Previous release
-
-## Highlights in v1.1.0
+## v1.1.0
 
 * **Tactical HUD Live Leaflet Map**: Real-time APRS station plotting, 2-hour live retention, optional track breadcrumbs, interactive `📍 Pick from Map` coordinate selector, and automatic local timezone detection.
 * **Quick Station & Wi-Fi Provisioning Wizard**: One-screen setup for callsign, auto-calculated APRS-IS passcode, SSID role, icon, coordinates, and Raspberry Pi Wi-Fi uplink.
