@@ -93,6 +93,10 @@ class StreamFramerState(str, Enum):
     READING_CONFIG = "reading_config"
 
 
+CONFIG_FRAME_MAGIC = b"#HELLO"
+CONFIG_FRAME_LEN = 518
+
+
 class StreamFramer:
     """
     State machine for TCP byte stream framing.
@@ -106,12 +110,34 @@ class StreamFramer:
         self._line_buffer = ""
         self._raw_buffer = bytearray()
         self._config_buffer = bytearray()
+        self._config_frame_started = False
         self._max_buffer_size = max_buffer_size
 
     def set_state(self, state: StreamFramerState):
         self.state = state
-        if state == StreamFramerState.READING_CONFIG:
-            self._config_buffer.clear()
+        self._config_buffer.clear()
+        self._config_frame_started = False
+
+    def _find_frame_start(self, buffer: bytearray) -> int:
+        """Locates a '#HELLO' configuration frame that begins a stream line.
+
+        APRS payloads may contain the literal text '#HELLO' inside a comment, so
+        a plain substring match would misframe the stream and swallow the next
+        518 bytes of live packets as EEPROM data. The hardware starts a
+        configuration frame at column 0 of a fresh line; a marker still inside
+        an unterminated text line is therefore live traffic, even when a config
+        read is in progress.
+        """
+        search_from = 0
+        while True:
+            idx = buffer.find(CONFIG_FRAME_MAGIC, search_from)
+            if idx == -1:
+                return -1
+            if idx > 0 and buffer[idx - 1 : idx] == b"\n":
+                return idx
+            if idx == 0 and not self._line_buffer:
+                return idx
+            search_from = idx + 1
 
     def feed(self, chunk: bytes) -> Dict[str, Any]:
         """
@@ -132,24 +158,30 @@ class StreamFramer:
 
         if self.state == StreamFramerState.READING_CONFIG:
             self._config_buffer.extend(chunk)
-            idx = self._config_buffer.find(b"#HELLO")
-            if idx == -1:
-                # Keep at most last 5 bytes in case #HELLO is split across chunk boundary
-                if len(self._config_buffer) > 5:
-                    pre = bytes(self._config_buffer[:-5])
-                    del self._config_buffer[:-5]
+            if not self._config_frame_started:
+                idx = self._find_frame_start(self._config_buffer)
+                if idx == -1:
+                    # Keep at most last 5 bytes in case #HELLO is split across
+                    # a chunk boundary.
+                    if len(self._config_buffer) > 5:
+                        pre = bytes(self._config_buffer[:-5])
+                        del self._config_buffer[:-5]
+                        result["lines"].extend(self._process_text_chunk(pre))
+                    return result
+
+                if idx > 0:
+                    pre = bytes(self._config_buffer[:idx])
+                    del self._config_buffer[:idx]
                     result["lines"].extend(self._process_text_chunk(pre))
-                return result
+                # Latched: never re-search this buffer, because a binary payload
+                # may itself contain "\n#HELLO" and would shift the frame start.
+                self._config_frame_started = True
 
-            if idx > 0:
-                pre = bytes(self._config_buffer[:idx])
-                del self._config_buffer[:idx]
-                result["lines"].extend(self._process_text_chunk(pre))
-
-            if len(self._config_buffer) >= 518:
-                payload = bytes(self._config_buffer[:518])
-                remaining = bytes(self._config_buffer[518:])
+            if len(self._config_buffer) >= CONFIG_FRAME_LEN:
+                payload = bytes(self._config_buffer[:CONFIG_FRAME_LEN])
+                remaining = bytes(self._config_buffer[CONFIG_FRAME_LEN:])
                 self._config_buffer.clear()
+                self._config_frame_started = False
                 self.state = StreamFramerState.STREAM
                 result["config_ready"] = payload
                 if remaining:
@@ -158,15 +190,15 @@ class StreamFramer:
 
         # STREAM mode: also detect unsolicited #HELLO frames (even across chunks)
         self._raw_buffer.extend(chunk)
-        idx = self._raw_buffer.find(b"#HELLO")
+        idx = self._find_frame_start(self._raw_buffer)
         if idx != -1:
             if idx > 0:
                 pre = bytes(self._raw_buffer[:idx])
                 del self._raw_buffer[:idx]
                 result["lines"].extend(self._process_text_chunk(pre))
-            if len(self._raw_buffer) >= 518:
-                result["config_ready"] = bytes(self._raw_buffer[:518])
-                trailing = bytes(self._raw_buffer[518:])
+            if len(self._raw_buffer) >= CONFIG_FRAME_LEN:
+                result["config_ready"] = bytes(self._raw_buffer[:CONFIG_FRAME_LEN])
+                trailing = bytes(self._raw_buffer[CONFIG_FRAME_LEN:])
                 self._raw_buffer.clear()
                 if trailing:
                     result["lines"].extend(self._process_text_chunk(trailing))
@@ -174,13 +206,14 @@ class StreamFramer:
                 # Transition to READING_CONFIG until remaining bytes arrive
                 self._config_buffer.extend(self._raw_buffer)
                 self._raw_buffer.clear()
+                self._config_frame_started = True
                 self.state = StreamFramerState.READING_CONFIG
             return result
 
         # Check if buffer ends with a partial prefix of b"#HELLO"
         keep = 0
-        for k in range(5, 0, -1):
-            if self._raw_buffer.endswith(b"#HELLO"[:k]):
+        for k in range(len(CONFIG_FRAME_MAGIC), 0, -1):
+            if self._raw_buffer.endswith(CONFIG_FRAME_MAGIC[:k]):
                 keep = k
                 break
 

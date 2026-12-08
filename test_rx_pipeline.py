@@ -153,6 +153,102 @@ class TestRxPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.tnc._heard_dirty)
         self.assertIn("OH2ABC-9", self.tnc.heard_stations)
 
+    async def test_longest_station_persistence_is_deferred(self):
+        with mock.patch.object(self.tnc, "_save_longest_stations") as save:
+            kept = self.tnc._record_longest_station(
+                "OH2ABC-9",
+                {
+                    "source": "OH2ABC-9",
+                    "is_server": False,
+                    "lat": 61.0,
+                    "lon": 24.0,
+                },
+                {"callsign": "OH2ABC-9"},
+                50.0,
+                180,
+                "2026-12-08T00:00:00+00:00",
+            )
+        save.assert_not_called()
+        self.assertTrue(kept)
+        self.assertTrue(self.tnc._longest_dirty)
+
+    async def test_manual_disconnect_suspends_auto_reconnect(self):
+        self.tnc.auto_reconnect = True
+        self.tnc.state = ConnectionState.DISCONNECTED
+
+        await self.tnc.disconnect(manual=True)
+        self.assertTrue(self.tnc.reconnect_suspended)
+
+        unreachable = mock.AsyncMock(return_value=True)
+        with mock.patch.object(self.tnc, "try_connect", new=unreachable):
+            await self.tnc._auto_reconnect_tick()
+        unreachable.assert_not_awaited()
+
+        with mock.patch.object(
+            self.tnc, "try_connect", new=mock.AsyncMock(return_value=True)
+        ):
+            await self.tnc.connect("127.0.0.1", 60000)
+        self.assertFalse(self.tnc.reconnect_suspended)
+
+    async def test_manual_disconnect_cancels_in_flight_connection(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        writer = mock.Mock()
+        writer.get_extra_info.return_value = None
+        writer.wait_closed = mock.AsyncMock()
+
+        async def delayed_open(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return mock.Mock(), writer
+
+        with (
+            mock.patch.object(
+                server.asyncio, "open_connection", side_effect=delayed_open
+            ),
+            mock.patch.object(self.tnc, "_listen_loop", new=mock.AsyncMock()),
+        ):
+            attempt = asyncio.create_task(self.tnc.try_connect("127.0.0.1", 60000))
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await self.tnc.disconnect(manual=True)
+            release.set()
+            self.assertFalse(await asyncio.wait_for(attempt, timeout=1.0))
+
+        self.assertEqual(self.tnc.state, ConnectionState.DISCONNECTED)
+        self.assertTrue(self.tnc.reconnect_suspended)
+        self.assertIsNone(self.tnc.writer)
+        writer.close.assert_called_once()
+
+    async def test_failed_persistence_keeps_dirty_flag_for_retry(self):
+        self.tnc._heard_dirty = True
+        self.tnc._longest_dirty = True
+        iterations = 0
+
+        async def sleep_until_third_iteration(_seconds):
+            nonlocal iterations
+            iterations += 1
+            if iterations > 2:
+                raise asyncio.CancelledError
+
+        with (
+            mock.patch.object(
+                server.asyncio, "sleep", side_effect=sleep_until_third_iteration
+            ),
+            mock.patch.object(
+                self.tnc, "_save_heard_stations", side_effect=[False, True]
+            ) as save_heard,
+            mock.patch.object(
+                self.tnc, "_save_longest_stations", side_effect=[False, True]
+            ) as save_longest,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.tnc._heard_flush_loop()
+
+        self.assertEqual(save_heard.call_count, 2)
+        self.assertEqual(save_longest.call_count, 2)
+        self.assertFalse(self.tnc._heard_dirty)
+        self.assertFalse(self.tnc._longest_dirty)
+
 
 class TestDiagnosticsEndpoint(unittest.TestCase):
     def setUp(self):

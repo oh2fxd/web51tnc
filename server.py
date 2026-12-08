@@ -101,6 +101,32 @@ VOLTAGE_RE = re.compile(r"^\d{1,2}\.\d{1,2}V$", re.IGNORECASE)
 IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
 CALLSIGN_RE = re.compile(r"^[A-Z0-9]{1,6}$")
 
+# Human-readable EEPROM selectors mirror numeric aliases parsed from the device.
+# Serialization prefers the numeric alias (it preserves unknown firmware codes),
+# so a save must drop the cached alias when the text field is submitted.
+CONFIG_ALIAS_FIELDS = (
+    ("gateway_path", "gateway_path_idx"),
+    ("weather_path", "weather_path_idx"),
+    ("gps_path", "gps_path_idx"),
+    ("lcd_type", "lcd_type_code"),
+)
+
+
+def _atomic_write(path: str, payload: Union[str, bytes]) -> None:
+    """Writes a sibling temp file and renames it, so a crash cannot truncate state."""
+    tmp_path = f"{path}.tmp"
+    if isinstance(payload, bytes):
+        with open(tmp_path, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+    else:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
 
 def verify_api_token(x_api_token: Optional[str] = Header(default=None)):
     """Optional API token guard configured via WEB51TNC_TOKEN environment variable."""
@@ -250,6 +276,12 @@ class TNCManager:
             "true",
             "yes",
         )
+        # A deliberate disconnect from the UI must stay disconnected; only an
+        # explicit connect (or an operator action) resumes the supervisor.
+        self.reconnect_suspended = False
+        # Invalidates a connection attempt that is still inside open_connection()
+        # when the operator disconnects or starts a newer attempt.
+        self._connect_generation = 0
         self.reader: Optional[asyncio.StreamReader] = None
         self.writer: Optional[asyncio.StreamWriter] = None
         self._io_lock = asyncio.Lock()
@@ -311,6 +343,7 @@ class TNCManager:
         # needs a few seconds of resolution, so writes are coalesced.
         self._heard_dirty = False
         self._last_stations_flush = 0.0
+        self._longest_dirty = False
 
         # WebSocket fan-out is decoupled from the RX loop: a slow browser tab
         # (e.g. over a remote tunnel) must never stall packet reception.
@@ -488,12 +521,30 @@ class TNCManager:
         if port:
             self.port = port
 
+        self._connect_generation += 1
+        generation = self._connect_generation
         await self.transition_state(ConnectionState.CONNECTING, "initiating_socket")
         try:
             logger.info("Connecting to NET51TNC at %s:%d...", self.ip, self.port)
-            self.reader, self.writer = await asyncio.wait_for(
+            reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self.ip, self.port), timeout=5.0
             )
+            if generation != self._connect_generation:
+                # A disconnect or newer attempt superseded us while the TCP
+                # handshake was in progress. Close this socket instead of
+                # publishing a link the operator already cancelled.
+                logger.info(
+                    "Discarding superseded connection to NET51TNC at %s:%d",
+                    self.ip,
+                    self.port,
+                )
+                try:
+                    writer.close()
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+                except (OSError, asyncio.TimeoutError) as ex:
+                    logger.debug("Superseded socket close warning: %s", ex)
+                return False
+            self.reader, self.writer = reader, writer
             sock = self.writer.get_extra_info("socket")
             local_addr = peer_addr = None
             if sock is not None:
@@ -529,6 +580,10 @@ class TNCManager:
                 TCP_KEEPALIVE_CNT,
             )
             await self.transition_state(ConnectionState.CONNECTED, "socket_opened")
+            if generation != self._connect_generation:
+                # The operator disconnected while the state change was being
+                # broadcast; disconnect() already closed this link.
+                return False
             return True
         except (OSError, asyncio.TimeoutError) as e:
             logger.warning(
@@ -540,6 +595,7 @@ class TNCManager:
             return False
 
     async def connect(self, ip: str, port: int = DEFAULT_PORT):
+        self.reconnect_suspended = False
         success = await self.try_connect(ip, port)
         if not success:
             raise HTTPException(
@@ -578,6 +634,7 @@ class TNCManager:
                 ConnectionState.REBOOTING,
             )
             and self.auto_reconnect
+            and not self.reconnect_suspended
         ):
             logger.info(
                 "Auto-connect daemon attempting link to %s:%d...",
@@ -594,7 +651,12 @@ class TNCManager:
                         "Initial config poll after auto-connect: %s", ex.detail
                     )
 
-    async def disconnect(self):
+    async def disconnect(self, manual: bool = False):
+        if manual:
+            # The supervisor respects this until an explicit connect arrives.
+            self.reconnect_suspended = True
+        # Invalidate any connection attempt still waiting in open_connection().
+        self._connect_generation += 1
         if self.reboot_task and not self.reboot_task.done():
             self.reboot_task.cancel()
             self.reboot_task = None
@@ -602,7 +664,10 @@ class TNCManager:
             self.listen_task.cancel()
             self.listen_task = None
         await self._close_writer()
-        logger.info("Disconnected from NET51TNC")
+        logger.info(
+            "Disconnected from NET51TNC%s",
+            " (auto-reconnect suspended)" if manual else "",
+        )
         await self.transition_state(ConnectionState.DISCONNECTED, "manual_disconnect")
 
     def _parse_status_text(self, text: str) -> bool:
@@ -692,18 +757,20 @@ class TNCManager:
             self.heard_stations.popitem(last=False)
         self._heard_dirty = True
 
-    def _save_heard_stations(self):
+    def _save_heard_stations(self) -> bool:
         """Persists live stations in RAM tmpfs (/dev/shm or /tmp) to avoid SD/USB flash wear.
 
         Called at most once per STATIONS_FLUSH_SEC (see _heard_flush_loop).
+        Returns False on failure so the dirty flag survives for a retry.
         """
         try:
-            tmp_path = f"{RAM_STATIONS_PATH}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(list(self.heard_stations.values()), f)
-            os.replace(tmp_path, RAM_STATIONS_PATH)
+            _atomic_write(
+                RAM_STATIONS_PATH, json.dumps(list(self.heard_stations.values()))
+            )
         except OSError as ex:
             logger.debug("Could not persist heard_stations to RAM tmpfs: %s", ex)
+            return False
+        return True
 
     def _load_persisted_state(self):
         """Restores last known EEPROM config from disk and live stations from RAM tmpfs."""
@@ -791,14 +858,21 @@ class TNCManager:
             gw_coords[0], gw_coords[1], float(lat), float(lon)
         )
 
-    def _save_longest_stations(self) -> None:
-        """Persists Hall of Fame longest-distance stations to backup_dir only on record updates."""
+    def _save_longest_stations(self) -> bool:
+        """Persists Hall of Fame longest-distance stations to backup_dir only on record updates.
+
+        Returns False on failure so the dirty flag survives for a retry.
+        """
         try:
             os.makedirs(self.backup_dir, exist_ok=True)
-            with open(self._longest_stations_path(), "w", encoding="utf-8") as f:
-                json.dump(self.get_longest_stations(), f, indent=2)
+            _atomic_write(
+                self._longest_stations_path(),
+                json.dumps(self.get_longest_stations(), indent=2),
+            )
         except OSError as ex:
             logger.warning("Failed to persist longest_stations.json: %s", ex)
+            return False
+        return True
 
     def _record_longest_station(
         self,
@@ -857,7 +931,8 @@ class TNCManager:
         kept = key in new_map
         self.longest_stations = new_map
         if kept:
-            self._save_longest_stations()
+            # Written by _heard_flush_loop, never on the packet reception path.
+            self._longest_dirty = True
         return kept
 
     def get_longest_stations(self, rf_only: bool = False) -> List[Dict[str, Any]]:
@@ -889,15 +964,41 @@ class TNCManager:
             payload_512 = bytes(raw_512[:512])
             json_text = json.dumps(parsed_config, indent=2, sort_keys=True)
 
-            if not os.path.exists(initial_bin):
-                with open(initial_bin, "wb") as f:
-                    f.write(payload_512)
-                with open(initial_json, "w", encoding="utf-8") as f:
-                    f.write(json_text)
+            initial_bin_existed = os.path.isfile(initial_bin)
+            if not initial_bin_existed:
+                _atomic_write(initial_bin, payload_512)
                 logger.info(
                     "Safekept first EEPROM download to %s (write-once golden backup)",
                     initial_bin,
                 )
+            if not os.path.isfile(initial_json):
+                # Repair a JSON sidecar lost after its write-once binary was
+                # stored, deriving it from that binary so the pair stays valid.
+                initial_payload = payload_512
+                if initial_bin_existed:
+                    try:
+                        with open(initial_bin, "rb") as f:
+                            initial_payload = f.read(512)
+                    except OSError as ex:
+                        logger.warning(
+                            "Cannot rebuild initial EEPROM JSON from %s: %s",
+                            initial_bin,
+                            ex,
+                        )
+                        initial_payload = b""
+                if len(initial_payload) == 512:
+                    try:
+                        initial_text = json.dumps(
+                            parse_eeprom(initial_payload), indent=2, sort_keys=True
+                        )
+                    except ValueError as ex:
+                        logger.warning(
+                            "Cannot parse %s to rebuild its JSON sidecar: %s",
+                            initial_bin,
+                            ex,
+                        )
+                    else:
+                        _atomic_write(initial_json, initial_text)
 
             existing_latest = None
             if os.path.isfile(latest_bin):
@@ -907,12 +1008,22 @@ class TNCManager:
                 except OSError:
                     existing_latest = None
 
+            latest_json_matches = False
+            if os.path.isfile(latest_json):
+                try:
+                    with open(latest_json, "r", encoding="utf-8") as f:
+                        latest_json_matches = f.read() == json_text
+                except OSError:
+                    latest_json_matches = False
+
             if existing_latest != payload_512:
-                with open(latest_bin, "wb") as f:
-                    f.write(payload_512)
-                with open(latest_json, "w", encoding="utf-8") as f:
-                    f.write(json_text)
-                logger.info("Updated %s (EEPROM bytes changed)", latest_bin)
+                _atomic_write(latest_bin, payload_512)
+            if not latest_json_matches:
+                # Also repairs a stale sidecar when a previous run stored the
+                # binary but failed before writing its JSON.
+                _atomic_write(latest_json, json_text)
+            if existing_latest != payload_512 or not latest_json_matches:
+                logger.info("Updated %s (EEPROM bytes or JSON changed)", latest_bin)
         except OSError as ex:
             logger.warning("Failed to safekeep EEPROM backup on disk: %s", ex)
 
@@ -1034,17 +1145,20 @@ class TNCManager:
         return last_heartbeat
 
     async def _heard_flush_loop(self) -> None:
-        """Coalesces heard_stations persistence to at most one write per interval."""
+        """Coalesces station + Hall of Fame persistence to one write per interval."""
         while True:
             try:
                 await asyncio.sleep(max(1.0, STATIONS_FLUSH_SEC))
-                if self._heard_dirty:
+                # Clear the flag only after a successful write, otherwise a
+                # transient disk error would silently drop the record.
+                if self._heard_dirty and self._save_heard_stations():
                     self._heard_dirty = False
-                    self._save_heard_stations()
+                if self._longest_dirty and self._save_longest_stations():
+                    self._longest_dirty = False
             except asyncio.CancelledError:
                 raise
             except Exception:
-                logger.exception("Periodic heard_stations flush failed")
+                logger.exception("Periodic station persistence flush failed")
 
     async def _broadcast_worker(self) -> None:
         """Drains the fan-out queue so RX never waits on a slow WebSocket client."""
@@ -1827,6 +1941,8 @@ async def lifespan(app: FastAPI):
     await tnc.disconnect()
     if tnc.heard_stations:
         tnc._save_heard_stations()
+    if tnc._longest_dirty:
+        tnc._save_longest_stations()
 
 
 app = FastAPI(
@@ -1861,6 +1977,7 @@ async def get_status():
         "state": tnc.state.value,
         "config_state": tnc.config_state.value,
         "reboot_seconds_remaining": tnc.reboot_seconds_remaining,
+        "auto_reconnect_suspended": tnc.reconnect_suspended,
         # Link/RX health: proves whether bytes still arrive from the TNC
         "rx": tnc.rx_diagnostics(),
     }
@@ -1886,6 +2003,7 @@ async def get_state_summary():
         "connection_state": tnc.state.value,
         "config_state": tnc.config_state.value,
         "reboot_seconds_remaining": tnc.reboot_seconds_remaining,
+        "auto_reconnect_suspended": tnc.reconnect_suspended,
         "is_ready": tnc.state == ConnectionState.CONNECTED
         and tnc.config_state != ConfigSyncState.SAVING,
         "ip": tnc.ip,
@@ -1955,8 +2073,12 @@ async def connect_tnc(req: ConnectRequest):
 
 @app.post("/api/disconnect", dependencies=[Depends(verify_api_token)])
 async def disconnect_tnc():
-    await tnc.disconnect()
-    return {"status": "disconnected", "state": tnc.state.value}
+    await tnc.disconnect(manual=True)
+    return {
+        "status": "disconnected",
+        "state": tnc.state.value,
+        "auto_reconnect_suspended": tnc.reconnect_suspended,
+    }
 
 
 @app.get("/api/config", dependencies=[Depends(verify_api_token)])
@@ -1978,10 +2100,17 @@ async def get_config():
 
 @app.post("/api/config", dependencies=[Depends(verify_api_token)])
 async def save_config(config: TNCConfigModel, force: bool = False):
+    incoming = config.model_dump(exclude_unset=True)
     merged: Dict[str, Any] = {}
     if tnc.last_config:
         merged.update(tnc.last_config)
-    merged.update(config.model_dump(exclude_unset=True))
+    merged.update(incoming)
+    # Serialization prefers the numeric *_idx/*_code aliases parsed from the
+    # device. When the operator submits the human-readable field, drop the
+    # stale cached alias so the new selection is not silently ignored.
+    for textual_field, coded_field in CONFIG_ALIAS_FIELDS:
+        if textual_field in incoming:
+            merged.pop(coded_field, None)
     return await tnc.write_config(merged, allow_uninitialized=force)
 
 
@@ -2665,8 +2794,8 @@ async def run_command(cmd_name: str):
 @app.get("/api/stations")
 async def get_stations(freshness: Optional[str] = None, rf_only: bool = False):
     now_dt = datetime.now(timezone.utc)
-    if tnc._prune_expired_stations(now_dt):
-        tnc._save_heard_stations()
+    if tnc._prune_expired_stations(now_dt) and not tnc._save_heard_stations():
+        tnc._heard_dirty = True
     gw_coords = tnc._get_gateway_coords()
     result = []
     for s in tnc.heard_stations.values():
@@ -2686,7 +2815,8 @@ async def get_stations(freshness: Optional[str] = None, rf_only: bool = False):
 @app.delete("/api/stations", dependencies=[Depends(verify_api_token)])
 async def clear_stations():
     tnc.heard_stations.clear()
-    tnc._save_heard_stations()
+    if not tnc._save_heard_stations():
+        tnc._heard_dirty = True
     await tnc.broadcast({"type": "stations_cleared"})
     return {"status": "cleared"}
 
@@ -2699,7 +2829,8 @@ async def get_longest_stations(rf_only: bool = False):
 @app.delete("/api/stations/longest", dependencies=[Depends(verify_api_token)])
 async def clear_longest_stations():
     tnc.longest_stations.clear()
-    tnc._save_longest_stations()
+    if not tnc._save_longest_stations():
+        tnc._longest_dirty = True
     await tnc.broadcast({"type": "longest_stations_cleared"})
     return {"status": "cleared"}
 
@@ -2720,8 +2851,8 @@ async def websocket_endpoint(websocket: WebSocket):
     tnc.active_websockets.append(websocket)
     try:
         now_dt = datetime.now(timezone.utc)
-        if tnc._prune_expired_stations(now_dt):
-            tnc._save_heard_stations()
+        if tnc._prune_expired_stations(now_dt) and not tnc._save_heard_stations():
+            tnc._heard_dirty = True
         gw_coords = tnc._get_gateway_coords()
         stations = []
         for s in tnc.heard_stations.values():

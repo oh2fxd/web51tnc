@@ -2,6 +2,7 @@
 Integration tests for Web51TNC FastAPI endpoints and Explicit State Machines.
 """
 
+import json
 import os
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ class TestServerStateMachines(unittest.TestCase):
         tnc.connecting = False
         tnc.config_state = ConfigSyncState.UNKNOWN
         tnc.reboot_seconds_remaining = None
+        tnc.reconnect_suspended = False
         tnc.raw_template = None
         tnc.last_config = None
 
@@ -121,6 +123,50 @@ class TestServerStateMachines(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 422)
 
+    def test_save_config_text_alias_overrides_cached_code(self):
+        from unittest.mock import AsyncMock, patch
+
+        tnc.last_config = {
+            "callsign": "N0CALL",
+            "ssid": 10,
+            "gateway_path": "- - -",
+            "gateway_path_idx": 0,
+            "weather_path": "- - -",
+            "weather_path_idx": 0,
+            "gps_path": "- - -",
+            "gps_path_idx": 0,
+            "lcd_type": "Close",
+            "lcd_type_code": 0,
+        }
+        mock_write = AsyncMock(return_value={"status": "success"})
+
+        with patch.object(tnc, "write_config", mock_write):
+            res = self.client.post(
+                "/api/config",
+                json={
+                    "callsign": "N0CALL",
+                    "ssid": 10,
+                    "gateway_path": "WIDE1-1,WIDE2-1",
+                    "weather_path": "WIDE1-1",
+                    "gps_path": "WIDE1-1",
+                    "lcd_type": "Color 320x240",
+                },
+            )
+
+        self.assertEqual(res.status_code, 200)
+        merged = mock_write.await_args.args[0]
+        self.assertEqual(merged["gateway_path"], "WIDE1-1,WIDE2-1")
+        self.assertEqual(merged["weather_path"], "WIDE1-1")
+        self.assertEqual(merged["gps_path"], "WIDE1-1")
+        self.assertEqual(merged["lcd_type"], "Color 320x240")
+        for coded_field in (
+            "gateway_path_idx",
+            "weather_path_idx",
+            "gps_path_idx",
+            "lcd_type_code",
+        ):
+            self.assertNotIn(coded_field, merged)
+
     def test_passcode_and_raw_eeprom_endpoints(self):
         res_pass = self.client.get("/api/passcode/N0CALL-10")
         self.assertEqual(res_pass.status_code, 200)
@@ -161,6 +207,38 @@ class TestServerStateMachines(unittest.TestCase):
             with open(os.path.join(tmpdir, "eeprom_latest.bin"), "rb") as f:
                 latest_on_disk = f.read()
             self.assertEqual(parse_eeprom(latest_on_disk)["callsign"], "SECOND")
+
+    def test_eeprom_backup_repairs_missing_or_stale_json_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            original_backup_dir = tnc.backup_dir
+            tnc.backup_dir = tmpdir
+            try:
+                first_bytes = build_eeprom({"callsign": "FIRST1", "ssid": 10})
+                second_bytes = build_eeprom({"callsign": "SECOND", "ssid": 5})
+                initial_json = os.path.join(tmpdir, "eeprom_initial.json")
+                latest_json = os.path.join(tmpdir, "eeprom_latest.json")
+
+                tnc._safekeep_eeprom(first_bytes, parse_eeprom(first_bytes))
+                # Simulate a crash after each binary was stored but before its
+                # JSON sidecar was written.
+                os.remove(initial_json)
+                os.remove(latest_json)
+
+                tnc._safekeep_eeprom(second_bytes, parse_eeprom(second_bytes))
+                with open(initial_json, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["callsign"], "FIRST1")
+                with open(latest_json, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["callsign"], "SECOND")
+
+                # A stale sidecar must be rewritten even though the binary is
+                # already identical to the current payload.
+                with open(latest_json, "w", encoding="utf-8") as f:
+                    json.dump({"callsign": "STALE"}, f)
+                tnc._safekeep_eeprom(second_bytes, parse_eeprom(second_bytes))
+                with open(latest_json, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["callsign"], "SECOND")
+            finally:
+                tnc.backup_dir = original_backup_dir
 
     def test_status_text_parser_ignores_arbitrary_v(self):
         tnc.latest_status = {

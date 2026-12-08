@@ -218,6 +218,10 @@ Open your browser at **`http://localhost:8000`** (or `http://<pi-ip>:8000`).
 ### Headless Raspberry Pi Auto-Reconnect
 By default, Web51TNC runs an autonomous background supervisor that continually maintains a link to the NET-51TNC. If the TNC reboots or the cable is disconnected, Web51TNC reconnects automatically and re-polls configuration without requiring browser interaction.
 
+Pressing **Disconnect** in the UI suspends that supervisor so the link stays down
+(`auto_reconnect_suspended` in `/api/status` and `/api/state`) until you press
+**Connect** again or restart the service.
+
 ### 🔍 Diagnosing "it received a few packets, then went quiet"
 The NET-51TNC firmware can stop streaming while the TCP socket still looks
 open (a wedged serial/RX path on the TNC side, or a W5100 buffer that filled up).

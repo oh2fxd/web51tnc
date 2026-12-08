@@ -448,6 +448,110 @@ class TestStateMachines(unittest.TestCase):
         self.assertEqual(res2["lines"], ["13.8V", "Server is connected"])
         self.assertEqual(framer.state, StreamFramerState.STREAM)
 
+    def test_literal_hello_inside_packet_comment_is_not_a_config_frame(self):
+        framer = StreamFramer()
+
+        res = framer.feed(b"OH2ABC-9>APRS,WIDE1-1:>beacon #HELLO world\r\n")
+        self.assertIsNone(res["config_ready"])
+        self.assertEqual(framer.state, StreamFramerState.STREAM)
+        self.assertEqual(res["lines"], ["OH2ABC-9>APRS,WIDE1-1:>beacon #HELLO world"])
+
+        # Following live packets must keep parsing as text, not be swallowed
+        # as a 518-byte EEPROM payload.
+        res2 = framer.feed(b"OH2DEF-7>APRS:!6010.50N/02456.20E-Test\r\n")
+        self.assertIsNone(res2["config_ready"])
+        self.assertEqual(len(res2["lines"]), 1)
+        self.assertEqual(framer.state, StreamFramerState.STREAM)
+
+    def test_hello_split_at_chunk_boundary_inside_text_line(self):
+        framer = StreamFramer()
+
+        res1 = framer.feed(b"OH2ABC-9>APRS:>comment #HEL")
+        self.assertIsNone(res1["config_ready"])
+        self.assertEqual(res1["lines"], [])
+
+        res2 = framer.feed(b"LO more text\r\n")
+        self.assertIsNone(res2["config_ready"])
+        self.assertEqual(res2["lines"], ["OH2ABC-9>APRS:>comment #HELLO more text"])
+
+    def test_stream_framer_detects_frame_at_buffer_start(self):
+        framer = StreamFramer()
+        payload = b"#HELLO" + (b"\x11" * 512)
+
+        res = framer.feed(payload)
+        self.assertIsNotNone(res["config_ready"])
+        self.assertEqual(res["config_ready"], payload)
+        self.assertEqual(framer.state, StreamFramerState.STREAM)
+
+    def test_literal_hello_comment_never_frames_at_any_split_point(self):
+        packet = b"OH2ABC-9>APRS:>beacon #HELLO world\r\n"
+        following = b"OH2DEF>APRS:>normal traffic\r\n" * 24
+
+        for mode in (StreamFramerState.STREAM, StreamFramerState.READING_CONFIG):
+            for split in range(1, len(packet)):
+                with self.subTest(mode=mode, split=split):
+                    framer = StreamFramer()
+                    framer.set_state(mode)
+                    res1 = framer.feed(packet[:split])
+                    res2 = framer.feed(packet[split:] + following)
+                    self.assertIsNone(res1["config_ready"])
+                    self.assertIsNone(res2["config_ready"])
+
+    def test_inline_hello_is_skipped_when_real_frame_follows(self):
+        comment = b"OH2ABC-9>APRS:>beacon #HELLO and #HELLO again\r\n"
+        frame = b"#HELLO" + (b"\x22" * 512)
+
+        for mode in (StreamFramerState.STREAM, StreamFramerState.READING_CONFIG):
+            with self.subTest(mode=mode):
+                framer = StreamFramer()
+                framer.set_state(mode)
+                res = framer.feed(comment + frame)
+                self.assertEqual(res["config_ready"], frame)
+                self.assertEqual(
+                    res["lines"], ["OH2ABC-9>APRS:>beacon #HELLO and #HELLO again"]
+                )
+
+    def test_real_config_frame_survives_every_split_point(self):
+        frame = b"#HELLO" + (b"\x11" * 512)
+
+        for mode in (StreamFramerState.STREAM, StreamFramerState.READING_CONFIG):
+            for split in range(1, len(frame)):
+                with self.subTest(mode=mode, split=split):
+                    framer = StreamFramer()
+                    framer.set_state(mode)
+                    res1 = framer.feed(frame[:split])
+                    res2 = framer.feed(frame[split:])
+                    ready = [
+                        item
+                        for item in (res1["config_ready"], res2["config_ready"])
+                        if item is not None
+                    ]
+                    self.assertEqual(ready, [frame])
+                    self.assertEqual(framer.state, StreamFramerState.STREAM)
+
+    def test_payload_hello_line_does_not_shift_latched_frame_start(self):
+        payload = b"A" * 50 + b"\n#HELLO" + b"B" * (512 - 57)
+        frame = b"#HELLO" + payload
+        self.assertEqual(len(frame), 518)
+
+        for mode in (StreamFramerState.STREAM, StreamFramerState.READING_CONFIG):
+            with self.subTest(mode=mode):
+                framer = StreamFramer()
+                framer.set_state(mode)
+                res1 = framer.feed(frame[:100])
+                res2 = framer.feed(frame[100:200])
+                res3 = framer.feed(frame[200:])
+                ready = [
+                    item
+                    for item in (
+                        res1["config_ready"],
+                        res2["config_ready"],
+                        res3["config_ready"],
+                    )
+                    if item is not None
+                ]
+                self.assertEqual(ready, [frame])
+
     def test_aprs_coord_to_decimal_and_distance_bearing(self):
         lat = aprs_coord_to_decimal("6010.20N", is_lon=False)
         lon = aprs_coord_to_decimal("02456.30E", is_lon=True)
