@@ -266,6 +266,29 @@ sudo systemctl stop web51tnc
 
 ---
 
+## 📝 Changelog
+
+### v1.4.1 — 2026-12-08
+
+**Protocol, reconnect and persistence hardening**
+
+* Configuration framing now accepts `#HELLO` only at the start of a fresh stream line and latches a validated header. APRS comments or binary payloads containing the literal text can no longer be mistaken for a 518-byte EEPROM frame.
+* **Disconnect** now invalidates a TCP connection attempt that is still in progress, so an in-flight handshake cannot reconnect after the operator stops the link.
+* Failed heard-station and Hall-of-Fame writes keep their dirty flag and retry on the next flush instead of losing the update.
+* EEPROM backup JSON sidecars are rebuilt from their binary when a partial write leaves them missing or stale.
+* Added regression tests for every TCP split point around `#HELLO`, in-flight disconnect races, and persistence/disk failures.
+
+### v1.4.0 — Link diagnostics & RX hardening
+
+* RX byte, line and packet counters exposed through `/api/status` and `/api/diagnostics`, plus `RX: <n>s ago` in the dashboard.
+* Listener exceptions no longer stop reception silently; TCP keepalive and the stall watchdog force recovery of a wedged link.
+* Queued WebSocket fan-out and coalesced station persistence keep slow browsers and storage from stalling packet reception.
+* See [RELEASE_NOTES.md](RELEASE_NOTES.md) for the full v1.4.0 notes.
+
+Earlier releases are available from the [Git tags](https://github.com/oh2fxd/web51tnc/tags).
+
+---
+
 ## 📖 Documentation & Technical References
 
 * **[PROTOCOL.md](PROTOCOL.md)**: Reverse-engineered protocol specification, 512-byte EEPROM memory map, Big-Endian timer structure, and firmware history (2012–2017).
