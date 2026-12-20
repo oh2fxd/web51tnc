@@ -48,3 +48,5 @@ Thumbs.db
 # Local maintainer release script & machine-local pre-commit hooks
 pushgit.sh
 .pre-commit-config.yaml
+
+AGENTS.md
